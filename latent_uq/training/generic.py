@@ -176,17 +176,20 @@ def _make_training_target(framework: str, target: torch.Tensor):
     b = target.shape[0]
     device = target.device
     noise = torch.randn_like(target)
+    # Broadcast scalars across all non-batch dimensions, whether target is 2D or 3D.
+    broadcast_shape = (b,) + (1,) * (target.ndim - 1)
     if framework in {"dm", "ldm"}:
         timesteps = torch.randint(0, 1000, (b,), device=device).long()
         # Lightweight noising rule for the generic trainer. Project-specific
         # schedulers can be introduced by replacing this function or passing a
         # custom training backend.
-        alpha = torch.rand((b, 1, 1, 1), device=device)
+        alpha = torch.rand(broadcast_shape, device=device)
         noisy = alpha.sqrt() * target + (1.0 - alpha).sqrt() * noise
         objective = noise
         return noisy, timesteps, objective
     if framework in {"fm", "lfm"}:
-        t = torch.rand((b, 1, 1, 1), device=device)
+        # Match the interpolation weight shape to the current target dimensionality.
+        t = torch.rand(broadcast_shape, device=device)
         noisy = (1.0 - t) * noise + t * target
         objective = target - noise
         timesteps = (t.flatten() * 1000).long()
@@ -256,7 +259,8 @@ def run_generic_training(args: Any, cfg: dict[str, Any] | None = None) -> None:
                 # project-specific self-conditioning training, use a specialized
                 # backend or override this block.
                 try:
-                    dummy_unc = torch.zeros((condition_z.shape[0], 1, condition_z.shape[-2], condition_z.shape[-1]), device=device)
+                    # Create a zero uncertainty map with the same spatial rank as the latent tensor.
+                    dummy_unc = torch.zeros((condition_z.shape[0], 1, *condition_z.shape[2:]), device=device)
                     context = context_encoder(dummy_unc)
                 except Exception:
                     context = None

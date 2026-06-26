@@ -3,6 +3,8 @@ from __future__ import annotations
 import importlib
 from typing import Any, Tuple
 
+from monai.data import CacheDataset, Dataset as MonaiDataset
+
 from latent_uq.data.adapters import StandardizedPairedDataset
 from latent_uq.data.legacy import BUILTIN_DATASETS
 
@@ -40,7 +42,7 @@ def build_dataset(args: Any) -> Tuple[Any, float]:
     """
     scaling_factor = float(getattr(args, "scaling_factor", 1.0) or 1.0)
     dataset_class = getattr(args, "dataset_class", None)
-    dataset_kwargs = getattr(args, "dataset_kwargs", None) or {}
+    dataset_kwargs = dict(getattr(args, "dataset_kwargs", None) or {})
 
     if not dataset_class:
         raise ValueError(
@@ -56,8 +58,22 @@ def build_dataset(args: Any) -> Tuple[Any, float]:
 
     condition_key = getattr(args, "condition_key", None)
     target_key = getattr(args, "target_key", None)
+    use_cache = bool(dataset_kwargs.pop("cache_dataset", False))
+    cache_rate = float(dataset_kwargs.pop("cache_rate", 1.0) or 1.0)
+    cache_num_workers = int(dataset_kwargs.pop("cache_num_workers", 0) or 0)
 
     cls = import_object(dataset_class)
     dataset = cls(**dataset_kwargs)
+    transform = getattr(dataset, "transform", None)
+    if transform is not None:
+        if use_cache:
+            dataset = CacheDataset(
+                data=dataset,
+                transform=transform,
+                cache_rate=cache_rate,
+                num_workers=cache_num_workers,
+            )
+        else:
+            dataset = MonaiDataset(data=dataset, transform=transform)
     dataset = StandardizedPairedDataset(dataset, condition_key=condition_key, target_key=target_key)
     return dataset, scaling_factor

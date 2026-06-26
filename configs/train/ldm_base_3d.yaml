@@ -1,0 +1,72 @@
+run:
+  framework: ldm
+  mode: base
+  experiment_name: ldm_base_ctpet_3d
+  task: ctpet3d
+  output_dir: outputs/checkpoints
+
+model:
+  in_ch: 6
+  out_ch: 3
+  vae_ckpt: C:/path/to/your/trained_vae3d_weights.pth
+  diff_ckpt: null
+
+  backbone_class: generative.networks.nets.DiffusionModelUNet
+  backbone_kwargs:
+    spatial_dims: 3
+    in_channels: 6
+    out_channels: 3
+    num_res_blocks: [2, 2, 2, 2]
+    num_channels: [64, 128, 128, 256]
+    attention_levels: [false, false, true, true]
+    norm_num_groups: 32
+    norm_eps: 1.0e-6
+    resblock_updown: false
+    num_head_channels: 8
+    with_conditioning: false
+    transformer_num_layers: 1
+    cross_attention_dim: null
+    upcast_attention: false
+    dropout_cattn: 0.0
+
+  vae_class: latent_uq.models3d.vae3d.Autoencoder
+  vae_kwargs:
+    spatial_dims: 3
+    in_channels: 1
+    out_channels: 1
+    num_res_blocks: [2, 2, 2]
+    num_channels: [32, 64, 128]
+    attention_levels: [false, false, false]
+    latent_channels: 3
+    norm_num_groups: 8
+    norm_eps: 1.0e-6
+    with_encoder_nonlocal_attn: false
+    with_decoder_nonlocal_attn: false
+    include_fc: false
+    use_combined_linear: false
+    use_flash_attention: false
+    use_checkpointing: false
+    use_convtranspose: false
+    norm_float16: false
+    print_info: false
+    save_mem: true
+
+training:
+  n_epochs: 305
+  batch_size: 1
+  lr: 1.5e-05
+  num_workers: 2
+  epoch_start: 0
+  diff_loss_weight: 1.0
+  backend: generic
+  loss_class: null
+  loss_kwargs: {}
+
+data:
+  dataset_class: latent_uq.data.ctpet3d_dataset.CTPET3DDataset
+  dataset_kwargs:
+    annotation_A: C:/path/to/source_or_condition.csv
+    annotation_B: C:/path/to/target.csv
+    split: train
+    cache_dataset: false
+  scaling_factor: 1.0
