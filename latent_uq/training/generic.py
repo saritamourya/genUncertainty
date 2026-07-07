@@ -8,6 +8,7 @@ from typing import Any, Mapping
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
+from torchvision.utils import make_grid
 
 from latent_uq.data.factory import build_dataset
 from latent_uq.data.batch import get_condition_target_case_id
@@ -193,6 +194,89 @@ def _make_training_target(framework: str, target: torch.Tensor):
         return noisy, timesteps, objective
     raise ValueError(f"Unsupported framework: {framework}")
 
+def _build_summary_writer(log_dir: Path, enabled: bool):
+    """Create a TensorBoard SummaryWriter lazily.
+
+    This keeps the package importable even when tensorboard is not installed.
+    If logging is enabled and tensorboard is missing, a clear runtime error is
+    raised with installation instructions.
+    """
+    if not enabled:
+        return None
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+    except Exception as exc:  # pragma: no cover - depends on environment
+        raise RuntimeError(
+            "TensorBoard logging is enabled but tensorboard is not installed. "
+            "Install it with `pip install tensorboard` or disable logging with "
+            "`--no-tensorboard` / `training.tensorboard: false`."
+        ) from exc
+    return SummaryWriter(log_dir=str(log_dir))
+
+def _as_image_tensor(x: torch.Tensor, max_items: int = 4) -> torch.Tensor:
+    """Prepare a tensor for TensorBoard image logging.
+
+    The function is intentionally conservative and task-agnostic:
+    - keeps only the first `max_items` samples;
+    - if the tensor has more than 3 channels, logs the first channel;
+    - normalizes each grid to [0, 1] through `make_grid(normalize=True)`.
+    """
+    x = x.detach().float().cpu()
+    if x.ndim == 5:
+        # For 3D tensors B,C,D,H,W, log the central slice.
+        x = x[:, :, x.shape[2] // 2]
+    if x.ndim == 3:
+        x = x.unsqueeze(1)
+    if x.ndim != 4:
+        raise ValueError(f"Expected image-like tensor with 3, 4 or 5 dims, got shape {tuple(x.shape)}")
+    x = x[:max_items]
+    if x.shape[1] not in (1, 3):
+        x = x[:, :1]
+    return make_grid(x, nrow=min(max_items, x.shape[0]), normalize=True, scale_each=True)
+
+
+def _log_training_images(
+    writer: Any | None,
+    *,
+    global_step: int,
+    condition: torch.Tensor,
+    target: torch.Tensor,
+    noisy: torch.Tensor,
+    prediction: torch.Tensor,
+    logvar: torch.Tensor | None = None,
+    prefix: str = "train",
+    max_items: int = 4,
+) -> None:
+    """Log representative training tensors to TensorBoard.
+
+    These visualizations are generic: for image-level models they correspond to
+    image-domain tensors; for latent models, `noisy` and `prediction` may be
+    latent-space tensors and should be interpreted as debugging maps.
+    """
+    if writer is None:
+        return
+    tensors = {
+        "condition": condition,
+        "target": target,
+        "noisy_or_latent_input": noisy,
+        "model_prediction": prediction,
+    }
+    if logvar is not None:
+        tensors["predicted_variance"] = torch.exp(logvar.detach().float())
+    for name, tensor in tensors.items():
+        try:
+            writer.add_image(f"{prefix}/{name}", _as_image_tensor(tensor, max_items=max_items), global_step)
+        except Exception as exc:
+            # Do not interrupt training because of a visualization-only issue.
+            writer.add_text(f"{prefix}/{name}_logging_warning", str(exc), global_step)
+
+
+def _should_log_images(batch_idx: int, num_batches: int) -> bool:
+    """Return True at the beginning and around half epoch."""
+    if num_batches <= 1:
+        return batch_idx == 0
+    half_idx = max(0, num_batches // 2)
+    return batch_idx in {0, half_idx}
 
 def run_generic_training(args: Any, cfg: dict[str, Any] | None = None) -> None:
     """Task-agnostic training loop.
@@ -237,44 +321,84 @@ def run_generic_training(args: Any, cfg: dict[str, Any] | None = None) -> None:
     output_dir = Path(getattr(args, "output_dir", "outputs/checkpoints")) / str(getattr(args, "experiment_name", "experiment"))
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    tensorboard_enabled = bool(getattr(args, "tensorboard", True))
+    tensorboard_dir = Path(getattr(args, "tensorboard_dir", None) or (output_dir / "tensorboard"))
+    image_log_max_items = int(getattr(args, "image_log_max_items", 4) or 4)
+    writer = _build_summary_writer(tensorboard_dir, tensorboard_enabled)
+    if writer is not None:
+        writer.add_text("config/framework", framework, 0)
+        writer.add_text("config/mode", mode, 0)
+        writer.add_text("config/dataset", dataset.__class__.__name__, 0)
+
+    global_step = 0
     backbone.train()
-    for epoch in range(n_epochs):
-        running = 0.0
-        for batch in loader:
-            condition, target, _ = get_condition_target_case_id(batch)
-            condition = condition.to(device).float()
-            target = target.to(device).float()
+    try:
+        for epoch in range(n_epochs):
+            running = 0.0
+            num_batches = max(len(loader), 1)
+            for batch_idx, batch in enumerate(loader):
+                condition, target, _ = get_condition_target_case_id(batch)
+                condition = condition.to(device).float()
+                target = target.to(device).float()
 
-            condition_z = _encode_if_needed(vae, condition, scaling_factor)
-            target_z = _encode_if_needed(vae, target, scaling_factor)
-            noisy, timesteps, objective = _make_training_target(framework, target_z)
-            model_input = torch.cat([noisy, condition_z], dim=1)
+                condition_z = _encode_if_needed(vae, condition, scaling_factor)
+                target_z = _encode_if_needed(vae, target, scaling_factor)
+                noisy, timesteps, objective = _make_training_target(framework, target_z)
+                model_input = torch.cat([noisy, condition_z], dim=1)
 
-            context = None
-            if mode == "selfcond" and context_encoder is not None:
-                # A neutral context keeps the generic loop executable. For exact
-                # project-specific self-conditioning training, use a specialized
-                # backend or override this block.
-                try:
-                    dummy_unc = torch.zeros((condition_z.shape[0], 1, condition_z.shape[-2], condition_z.shape[-1]), device=device)
-                    context = context_encoder(dummy_unc)
-                except Exception:
-                    context = None
+                context = None
+                if mode == "selfcond" and context_encoder is not None:
+                    # A neutral context keeps the generic loop executable. For exact
+                    # project-specific self-conditioning training, use a specialized
+                    # backend or override this block.
+                    try:
+                        dummy_unc = torch.zeros((condition_z.shape[0], 1, condition_z.shape[-2], condition_z.shape[-1]), device=device)
+                        context = context_encoder(dummy_unc)
+                    except Exception:
+                        context = None
 
-            pred, logvar = _call_model(backbone, model_input, timesteps, context=context)
-            if mode in {"aleatoric", "selfcond"} and logvar is not None:
-                loss = criterion(pred, logvar, objective)
-            else:
-                loss = criterion(pred, objective)
+                pred, logvar = _call_model(backbone, model_input, timesteps, context=context)
+                if mode in {"aleatoric", "selfcond"} and logvar is not None:
+                    loss = criterion(pred, logvar, objective)
+                else:
+                    loss = criterion(pred, objective)
 
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            optimizer.step()
-            running += float(loss.detach().cpu())
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                optimizer.step()
 
-        mean_loss = running / max(len(loader), 1)
-        print(f"Epoch {epoch + 1}/{n_epochs} - loss: {mean_loss:.6f}")
-        torch.save({"model": backbone.state_dict(), "epoch": epoch + 1, "loss": mean_loss}, output_dir / f"model_ep_{epoch + 1}.pth")
+                loss_value = float(loss.detach().cpu())
+                running += loss_value
+                if writer is not None:
+                    writer.add_scalar("train/loss_step", loss_value, global_step)
+                    writer.add_scalar("train/epoch_fraction", epoch + (batch_idx + 1) / num_batches, global_step)
+                    if logvar is not None:
+                        writer.add_scalar("train/logvar_mean", float(logvar.detach().mean().cpu()), global_step)
+                        writer.add_scalar("train/variance_mean", float(torch.exp(logvar.detach().float()).mean().cpu()), global_step)
+                    if _should_log_images(batch_idx, num_batches):
+                        _log_training_images(
+                            writer,
+                            global_step=global_step,
+                            condition=condition,
+                            target=target,
+                            noisy=noisy,
+                            prediction=pred,
+                            logvar=logvar,
+                            prefix="train",
+                            max_items=image_log_max_items,
+                        )
+
+                global_step += 1
+
+            mean_loss = running / num_batches
+            print(f"Epoch {epoch + 1}/{n_epochs} - loss: {mean_loss:.6f}")
+            if writer is not None:
+                writer.add_scalar("train/loss_epoch", mean_loss, epoch + 1)
+            torch.save({"model": backbone.state_dict(), "epoch": epoch + 1, "loss": mean_loss}, output_dir / f"model_ep_{epoch + 1}.pth")
+    finally:
+        if writer is not None:
+            writer.flush()
+            writer.close()
 
     metadata = {
         "framework": framework,
